@@ -12,6 +12,7 @@ use skrifa::bitmap::{BitmapData, BitmapGlyph, Origin};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{GlyphId, MetadataProvider};
 
+use crate::color_glyphs::Limits;
 use crate::layout::{PlacedGlyph, TextLayout};
 use crate::raster::{Bounds, Xform};
 use crate::render::{color_in, glyph_xform};
@@ -77,13 +78,27 @@ struct Vertex {
     uv: (f64, f64),
 }
 
+/// Ordinary outline-only text needs no per-glyph bitmap lookup.
+fn has_strikes(layout: &TextLayout) -> bool {
+    layout
+        .faces
+        .iter()
+        .any(|face| skrifa::FontRef::from_index(face.font.data.as_ref(), face.font.index).is_ok_and(|font| font.bitmap_strikes().format().is_some()))
+}
+
 pub(crate) fn has_visible(layout: &TextLayout) -> bool {
+    if !has_strikes(layout) {
+        return false;
+    }
     layout.glyphs.iter().any(|placed| {
         layout.styles.get(placed.style as usize).is_some_and(|s| s.color.alpha.is_finite() && s.color.alpha > 0.0) && glyph(layout, placed).is_some()
     })
 }
 
 pub(crate) fn bounds(layout: &TextLayout, transform: &Affine, warp: Option<&Warp>, bounds: &mut Bounds) {
+    if !has_strikes(layout) {
+        return;
+    }
     for placed in &layout.glyphs {
         if let Some((bitmap, local)) = glyph(layout, placed) {
             mesh(bitmap.width, bitmap.height, local, Xform(transform.m), warp, |vertices| {
@@ -162,7 +177,8 @@ impl Image {
     fn new(bitmap: &BitmapGlyph<'_>, format: &PixelFormat) -> Option<Self> {
         let rgba = decode(bitmap)?;
         let stride = format.mode.color_channels() + 1;
-        let mut pixels = Vec::with_capacity(rgba.len() / 4 * stride);
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact((rgba.len() / 4).checked_mul(stride)?).ok()?;
         for p in rgba.chunks_exact(4) {
             let alpha = f32::from(p[3]) / 255.0;
             let color = Color::rgba(f32::from(p[0]) / 255.0, f32::from(p[1]) / 255.0, f32::from(p[2]) / 255.0, alpha);
@@ -193,13 +209,21 @@ fn edge(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> f64 {
     (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
 }
 
-fn paint_triangle(mut vertices: [Vertex; 3], image: &Image, opacity: f32, width: usize, height: usize, acc: &mut [f32]) {
+struct Target<'a> {
+    size: (usize, usize),
+    pixels: &'a mut [f32],
+    dirty_rows: &'a mut [bool],
+    work: u64,
+}
+
+fn paint_triangle(mut vertices: [Vertex; 3], image: &Image, opacity: f32, target: &mut Target<'_>) -> Option<()> {
+    let (width, height) = target.size;
     if !vertices.iter().all(|v| v.p.0.is_finite() && v.p.1.is_finite()) {
-        return;
+        return Some(());
     }
     let area = edge(vertices[0].p, vertices[1].p, vertices[2].p);
     if area.abs() < 1e-10 {
-        return;
+        return Some(());
     }
     if area < 0.0 {
         vertices.swap(1, 2);
@@ -210,6 +234,8 @@ fn paint_triangle(mut vertices: [Vertex; 3], image: &Image, opacity: f32, width:
     let max_x = a.p.0.max(b.p.0).max(c.p.0).ceil().clamp(0.0, width as f64) as usize;
     let min_y = a.p.1.min(b.p.1).min(c.p.1).floor().clamp(0.0, height as f64) as usize;
     let max_y = a.p.1.max(b.p.1).max(c.p.1).ceil().clamp(0.0, height as f64) as usize;
+    let area_cost = (max_x - min_x) as u64 * (max_y - min_y) as u64;
+    target.work = target.work.checked_sub(area_cost)?;
     // Opposite ownership of shared edges prevents double blending along each mesh diagonal.
     let inside = |e: f64, a: Vertex, b: Vertex| e > 0.0 || (e == 0.0 && (b.p.1 < a.p.1 || (b.p.1 == a.p.1 && b.p.0 > a.p.0)));
     for y in min_y..max_y {
@@ -225,25 +251,60 @@ fn paint_triangle(mut vertices: [Vertex; 3], image: &Image, opacity: f32, width:
             image.sample(u, v, &mut sample);
             let alpha = sample.get(image.stride - 1).copied().unwrap_or(0.0) * opacity;
             let start = (y * width + x) * image.stride;
-            if let Some(dest) = acc.get_mut(start..start + image.stride) {
+            if let Some(dirty) = target.dirty_rows.get_mut(y) {
+                *dirty = true;
+            }
+            if let Some(dest) = target.pixels.get_mut(start..start + image.stride) {
                 for (dest, source) in dest.iter_mut().zip(sample) {
                     *dest = source * opacity + *dest * (1.0 - alpha);
                 }
             }
         }
     }
+    Some(())
 }
 
-pub(crate) fn composite(layout: &TextLayout, transform: &Xform, warp: Option<&Warp>, format: &PixelFormat, width: usize, height: usize, acc: &mut [f32]) {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn composite(
+    layout: &TextLayout,
+    transform: &Xform,
+    warp: Option<&Warp>,
+    format: &PixelFormat,
+    size: (usize, usize),
+    acc: &mut [f32],
+    dirty_rows: &mut [bool],
+    limits: Limits,
+) -> Option<()> {
+    if !has_strikes(layout) {
+        return Some(());
+    }
+    let mut target = Target { size, pixels: acc, dirty_rows, work: limits.work };
     let mut images: HashMap<(u32, u32), Option<Image>> = HashMap::new();
     let mut cached_bytes = 0usize;
     for placed in &layout.glyphs {
         let Some((bitmap, local)) = glyph(layout, placed) else { continue };
         let Some(style) = layout.styles.get(placed.style as usize) else { continue };
+        let opacity = style.color.alpha.clamp(0.0, 1.0);
+        if !opacity.is_finite() || opacity == 0.0 {
+            continue;
+        }
         let key = (placed.face, placed.id);
         if !images.contains_key(&key) {
             // Keep repeated letters cheap without retaining an image for every glyph in a
             // hostile document. One decoded image is separately bounded by MAX_SIDE.
+            let area = u64::from(bitmap.width) * u64::from(bitmap.height);
+            target.work = target.work.checked_sub(area)?;
+            let bytes_per_pixel = 4 * (format.mode.color_channels() + 1) as u64;
+            // Include the straight RGBA, decoder output, and bounded PNG scratch beside the cache.
+            let scratch = if matches!(bitmap.data, BitmapData::Png(_)) { MAX_BYTES as u64 + area * 4 } else { 0 };
+            let needed = scratch + area * (4 + bytes_per_pixel);
+            if needed > limits.bytes {
+                return None;
+            }
+            if needed > limits.bytes.saturating_sub(cached_bytes as u64) {
+                images.clear();
+                cached_bytes = 0;
+            }
             let image = Image::new(&bitmap, format);
             let bytes = image.as_ref().map_or(0, |image| image.pixels.len() * size_of::<f32>());
             if cached_bytes.saturating_add(bytes) > 32 * 1024 * 1024 || images.len() >= 256 {
@@ -255,9 +316,13 @@ pub(crate) fn composite(layout: &TextLayout, transform: &Xform, warp: Option<&Wa
         }
         let Some(image) = images.get(&key) else { continue };
         let Some(image) = image else { continue };
-        let opacity = if style.color.alpha.is_finite() { style.color.alpha.clamp(0.0, 1.0) } else { 0.0 };
-        mesh(bitmap.width, bitmap.height, local, *transform, warp, |vertices| paint_triangle(vertices, image, opacity, width, height, acc));
+        let mut result = Some(());
+        mesh(bitmap.width, bitmap.height, local, *transform, warp, |vertices| {
+            result = result.and_then(|()| paint_triangle(vertices, image, opacity, &mut target));
+        });
+        result?;
     }
+    Some(())
 }
 
 #[cfg(test)]
@@ -313,7 +378,13 @@ mod tests {
             let image = Image::new(&bitmap(BitmapData::Bgra(&pixels)), &format).unwrap();
             let mut acc = vec![0.0; 36 * image.stride];
             // Rotate 90 degrees, double the size and translate: covers [1,5) × [1,5).
-            mesh(2, 2, Xform([0.0, 2.0, -2.0, 0.0, 5.0, 1.0]), Xform::IDENTITY, None, |v| paint_triangle(v, &image, 0.5, 6, 6, &mut acc));
+            let mut dirty = [false; 6];
+            let mut target = Target { size: (6, 6), pixels: &mut acc, dirty_rows: &mut dirty, work: 32 };
+            mesh(2, 2, Xform([0.0, 2.0, -2.0, 0.0, 5.0, 1.0]), Xform::IDENTITY, None, |v| {
+                paint_triangle(v, &image, 0.5, &mut target).unwrap();
+            });
+            assert_eq!(target.work, 0);
+            assert_eq!(dirty, [false, true, true, true, true, false]);
             for y in 0..6 {
                 for x in 0..6 {
                     let alpha = acc[(y * 6 + x) * image.stride + image.stride - 1];

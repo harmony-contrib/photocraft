@@ -1,8 +1,13 @@
 //! OpenHarmony display ICC profile detection and window snapshot colour picking.
 
+use craft::color_ui::ui::{CaptureResult, CaptureSource};
+use craft::platform::screen::{Capture, MAX_PIXELS, ScreenError, ScreenImage};
 use photocraft_engine::display_color::Display;
-use photocraft_ui_egui::screen_picker::{Capture, MAX_PIXELS, Pending, ScreenImage, Service};
 use std::sync::mpsc::Receiver;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub type Detection = Result<Vec<Display>, String>;
 
@@ -57,16 +62,16 @@ pub fn detect() -> Detection {
     Ok(displays)
 }
 
-pub fn profile_for_display(display_id: u32) -> Option<Vec<u8>> {
+pub fn profile_for_display(display_id: u32) -> Option<Arc<Vec<u8>>> {
     let displays = detect().ok()?;
     let matched = displays.iter().find(|d| d.id == display_id).or_else(|| displays.first())?;
-    matched.icc.as_ref().map(|arc| (**arc).clone())
+    matched.icc.clone()
 }
 
 /// Maps OpenHarmony `OH_NativeColorSpaceManager` `ColorSpaceName` enum values
 /// (`NativeDisplayManager_DisplayInfo::colorSpace`) to the closest built-in ICC profile.
-fn ohos_color_space_builtin(color_spaces: &[u32]) -> (photocraft_cms::Builtin, &'static str) {
-    use photocraft_cms::Builtin;
+fn ohos_color_space_builtin(color_spaces: &[u32]) -> (craft_cms::Builtin, &'static str) {
+    use craft_cms::Builtin;
     // DCI_P3 = 2, DISPLAY_P3 = 3, P3_HLG = 11, P3_PQ = 12, DISPLAY_P3_LIMIT = 14, LINEAR_P3 = 23
     if color_spaces.iter().any(|&cs| matches!(cs, 2 | 3 | 11 | 12 | 14 | 23)) {
         return (Builtin::DisplayP3, "Display P3");
@@ -83,37 +88,39 @@ fn ohos_color_space_builtin(color_spaces: &[u32]) -> (photocraft_cms::Builtin, &
     (Builtin::Srgb, "sRGB IEC61966-2.1")
 }
 
-#[derive(Clone, Copy)]
-struct Placement {
-    index: usize,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
+pub type CaptureFactory = Arc<dyn Fn() -> Box<dyn CaptureSource> + Send + Sync>;
+
+struct Pending {
+    receiver: Receiver<CaptureResult>,
+    cancelled: Arc<AtomicBool>,
 }
 
-fn find_monitor(placements: &[Placement], x: i32, y: i32, w: u32, h: u32) -> Option<usize> {
-    placements.iter().find(|p| p.x == x && p.y == y && p.width == w && p.height == h).map(|p| p.index)
+impl CaptureSource for Pending {
+    fn poll(&self) -> Option<CaptureResult> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(ScreenError::Failed("Window capture stopped".into()))),
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 fn count(width: usize, height: usize) -> Result<usize, String> {
     width.checked_mul(height).filter(|&n| n > 0 && n <= MAX_PIXELS).ok_or_else(|| "Screen capture exceeds the 64 MP memory budget".into())
 }
 
-pub fn screen_color_service(cc: &eframe::CreationContext<'_>) -> Option<Service> {
+pub fn screen_color_service(cc: &eframe::CreationContext<'_>) -> Option<CaptureFactory> {
     let window = cc.winit_window()?.clone();
-    Some(Box::new(move |ctx| {
+    let ctx = cc.egui_ctx.clone();
+    Some(Arc::new(move || {
         let (tx, rx) = std::sync::mpsc::channel();
         let fallback = tx.clone();
-        let placements: Vec<Placement> = window
-            .available_monitors()
-            .enumerate()
-            .map(|(index, m)| {
-                let p = m.position();
-                let size = m.size();
-                Placement { index, x: p.x, y: p.y, width: size.width, height: size.height }
-            })
-            .collect();
         let ohos_window_id = {
             use winit::platform::ohos::WindowExtOpenHarmony as _;
             window.real_window_id()
@@ -123,17 +130,17 @@ pub fn screen_color_service(cc: &eframe::CreationContext<'_>) -> Option<Service>
         let scale = ctx.native_pixels_per_point().unwrap_or(1.0);
         let wake = ctx.clone();
         if let Err(e) = std::thread::Builder::new().name("screen-color-picker".into()).spawn(move || {
-            let result = capture_ohos(ohos_window_id, scale, &stop, &placements);
+            let result = capture_ohos(ohos_window_id, scale, &stop).map_err(ScreenError::Failed);
             let _ = tx.send(result);
             wake.request_repaint();
         }) {
-            let _ = fallback.send(Err(format!("Could not start screen color picker: {e}")));
+            let _ = fallback.send(Err(ScreenError::Failed(format!("Could not start screen color picker: {e}"))));
         }
-        Pending { receiver: rx, cancelled }
+        Box::new(Pending { receiver: rx, cancelled })
     }))
 }
 
-fn capture_ohos(primary_window_id: Option<i32>, scale: f32, stop: &std::sync::atomic::AtomicBool, placements: &[Placement]) -> Result<Capture, String> {
+fn capture_ohos(primary_window_id: Option<i32>, scale: f32, stop: &std::sync::atomic::AtomicBool) -> Result<Capture, String> {
     let mut window_ids = Vec::new();
     if let Some(id) = primary_window_id.filter(|&id| id > 0) {
         window_ids.push(id);
@@ -154,7 +161,7 @@ fn capture_ohos(primary_window_id: Option<i32>, scale: f32, stop: &std::sync::at
     let mut last_error = None;
     for id in window_ids.into_iter().take(16) {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(Capture::Color(None));
+            return Err("Window capture cancelled".into());
         }
         match openharmony_ability::snapshot_window(id) {
             Ok(snap) => {
@@ -162,17 +169,13 @@ fn capture_ohos(primary_window_id: Option<i32>, scale: f32, stop: &std::sync::at
                 total =
                     total.checked_add(count(width, height)?).filter(|&n| n <= MAX_PIXELS).ok_or("Combined windows exceed the screen picker memory budget")?;
                 let w_px = if snap.window_width > 0 { snap.window_width } else { snap.width };
-                let h_px = if snap.window_height > 0 { snap.window_height } else { snap.height };
-                let monitor = find_monitor(placements, snap.window_x, snap.window_y, w_px, h_px).or_else(|| placements.first().map(|p| p.index));
-                let profile = profile_for_display(snap.display_id);
                 images.push(ScreenImage {
-                    monitor,
-                    position: egui::pos2(snap.window_x as f32, snap.window_y as f32) / scale,
-                    size: egui::vec2(w_px as f32, h_px as f32) / scale,
-                    width,
-                    height,
-                    rgba: snap.rgba,
-                    profile,
+                    origin: [snap.window_x, snap.window_y],
+                    size: [snap.width, snap.height],
+                    scale: scale * snap.width as f32 / w_px as f32,
+                    rgba: Arc::new(snap.rgba),
+                    icc_profile: profile_for_display(snap.display_id),
+                    name: format!("Window {id}"),
                 });
             }
             Err(err) => {
@@ -192,7 +195,7 @@ mod tests {
 
     #[test]
     fn ohos_color_spaces_map_to_valid_icc_profiles() {
-        use photocraft_cms::Builtin;
+        use craft_cms::Builtin;
         assert_eq!(ohos_color_space_builtin(&[4, 3]), (Builtin::DisplayP3, "Display P3"));
         assert_eq!(ohos_color_space_builtin(&[1]), (Builtin::AdobeRgbCompat, "Adobe RGB (1998)"));
         assert_eq!(ohos_color_space_builtin(&[9]), (Builtin::Rec2020, "Rec. ITU-R BT.2020"));

@@ -117,8 +117,8 @@ pub fn start(ability: OpenHarmonyApp) -> Result<(), String> {
     options.centered = !crate::ui_state::has_saved_position(options.persistence_path.as_deref());
     let t_sentinel = std::time::Instant::now();
     let os = crate::gpu_startup::Os::current();
-    let prefs = services::prefs_file(&directory);
-    let (pref, mode) = crate::gpu_startup::read_rendering_prefs(Some(&prefs));
+    let prefs = photocraft_engine::prefs::read_saved(Some(&directory)).prefs.performance;
+    let (pref, mode) = crate::gpu_startup::rendering_prefs(&prefs);
     let (previous, sentinel) = crate::gpu_startup::Sentinel::begin(&directory);
     let plan = crate::gpu_startup::plan_with_mode(pref, mode, previous.crashed(), None, false, os);
     if let Some(m) = previous.crashed() {
@@ -136,10 +136,9 @@ pub fn start(ability: OpenHarmonyApp) -> Result<(), String> {
         }
     }
     let gpu_note: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
-    let wanted_adapter =
-        crate::gpu_startup::wanted_adapter(std::env::var("PHOTOCRAFT_GPU_ADAPTER").ok().as_deref(), &crate::gpu_startup::read_gpu_adapter(Some(&prefs)));
+    let wanted_adapter = crate::gpu_startup::wanted_adapter(std::env::var("PHOTOCRAFT_GPU_ADAPTER").ok().as_deref(), &crate::gpu_startup::gpu_adapter(&prefs));
     crate::gpu_startup::configure(&mut options.wgpu_options.wgpu_setup, &plan, os, wanted_adapter, sentinel.clone(), gpu_note.clone());
-    if crate::gpu_startup::read_low_latency(Some(&prefs)) {
+    if prefs.low_latency_drawing {
         options.wgpu_options.surface.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
     }
     // API 26's emulator exposes GLES; the editor can still use its wgpu canvas on this backend.
@@ -171,15 +170,29 @@ pub fn start(ability: OpenHarmonyApp) -> Result<(), String> {
         Box::new(move |cc| {
             // Keep floating panels embedded in the single OpenHarmony ability window.
             cc.egui_ctx.set_embed_viewports(true);
-            PhotocraftApp::install_type_reset_hooks(&cc.egui_ctx);
+            PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
             let egui_ctx = cc.egui_ctx.clone();
             let render_state = cc.wgpu_render_state.clone();
             let cursor_pos = cursor_service(cc);
             let screen_pick = display::screen_color_service(cc);
+            let control_channel = if let Some((listener, workspace, token)) = control {
+                let host = craft::ui::runtime::windows::WindowHost::of(&egui_ctx);
+                let (requests, server) = craft::automation::server::serve(listener, token, host)?;
+                Some((requests, server, workspace))
+            } else {
+                None
+            };
             let create = move || {
-                let services =
-                    services::build(&ability, &grants, &egui_ctx, events, cursor_pos, screen_pick, control.as_ref().map(|(_, workspace, _)| workspace.clone()));
-                let mut app = PhotocraftApp::new(Session::new(), services);
+                let services = services::build(
+                    &ability,
+                    &grants,
+                    &egui_ctx,
+                    events,
+                    cursor_pos,
+                    screen_pick,
+                    control_channel.as_ref().map(|(_, _, workspace)| workspace.clone()),
+                );
+                let mut app = PhotocraftApp::with_context(egui_ctx.clone(), Session::new(), services);
                 app.background_jobs = true;
                 if let Some(rx) = monitor {
                     app.services.read_displays = Some(Arc::new(display::detect_async));
@@ -230,8 +243,9 @@ pub fn start(ability: OpenHarmonyApp) -> Result<(), String> {
                         log::warn!("couldn't remember GPU backend {}: {e}", b.name());
                     }
                 });
-                if let Some((listener, _, token)) = control {
-                    app = app.with_control(crate::control_server::start(listener, token, egui_ctx.clone()));
+                if let Some((requests, server, _)) = control_channel {
+                    app = app.with_control(requests);
+                    app.services.agent_link = Some(craft::automation::agents::AgentLink::from_launch(server));
                 }
                 log::info!("PhotoCraft native editor ready");
                 app
@@ -260,12 +274,18 @@ pub fn start(ability: OpenHarmonyApp) -> Result<(), String> {
 /// Keep the Ability's UI thread responsive while the native font catalogue loads.
 struct StartupApp {
     fonts_ready: std::sync::mpsc::Receiver<Result<(), String>>,
-    create: Option<Box<dyn FnOnce() -> PhotocraftApp>>,
-    app: Option<PhotocraftApp>,
+    create: Option<Box<dyn FnOnce() -> Box<PhotocraftApp>>>,
+    app: Option<Box<PhotocraftApp>>,
     error: Option<String>,
 }
 
 impl eframe::App for StartupApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if let Some(app) = &mut self.app {
+            app.save(storage);
+        }
+    }
+
     fn on_exit(&mut self) {
         if let Some(app) = &mut self.app {
             app.on_exit();

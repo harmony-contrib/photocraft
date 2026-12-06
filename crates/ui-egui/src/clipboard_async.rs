@@ -47,9 +47,7 @@ pub(crate) fn poll(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     let result = result.and_then(|image| {
-        if let Some(image) = image {
-            app.import_clipboard_image(image);
-        }
+        app.import_clipboard_image(image);
         if app.session.clipboard.is_none() {
             return Err("Nothing to paste: the clipboard holds no image".into());
         }
@@ -80,7 +78,7 @@ mod tests {
     use photocraft_engine::Session;
     use std::sync::mpsc;
 
-    fn app() -> (PhotocraftApp, mpsc::Sender<Result<Option<Image>, String>>) {
+    fn app() -> (Box<PhotocraftApp>, mpsc::Sender<Result<Option<Image>, String>>) {
         let (tx, rx) = mpsc::channel();
         let mut receiver = Some(rx);
         let services = Services { clipboard_read_async: Some(Box::new(move || receiver.take().unwrap())), ..Default::default() };

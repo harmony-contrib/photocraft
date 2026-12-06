@@ -3,8 +3,8 @@
 //! Atomic replacement needs the containing directory: a single-file grant cannot create a sibling
 //! temporary file.
 
+use craft::host::{FileError, Files, PendingPick, PickId, PickKind, PickRequest, Picked, WriteIntent};
 use openharmony_ability::OpenHarmonyApp;
-use photocraft_ui_egui::{FileDialogAnswer, FileDialogFn, FileDialogRequest};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -15,40 +15,6 @@ use winit::platform::ohos::{
     plugins::files::{FileDialogFilter, FileDialogOptions, FilesExt as _},
     task,
 };
-
-/// Everything File › Open reads on OpenHarmony.
-const OPEN_EXTS: &[&str] = &[
-    "pcraft", "pdn", "ora", "xcf", "xcfgz", "gz", "kra", "krz", "psd", "psb", "psdt", "png", "jpg", "jpeg", "tif", "tiff", "webp", "gif", "bmp", "dib", "tga",
-    "ico", "qoi", "exr", "hdr", "pbm", "pgm", "ppm", "pnm", "pam", "pfm", "pcx", "dds", "xpm", "fits", "fit", "fts", "dpx", "cin", "dcm", "dicom", "dc3",
-    "iff", "lbm", "ilbm", "heic", "heif", "hif", "dng", "cr2", "cr3", "nef", "nrw", "arw", "pef", "orf", "rw2", "raf", "abr", "grd", "asl", "svg", "svgz",
-    "aco", "act", "ase", "kys", "af", "afdesign", "afphoto", "afpub",
-];
-
-const SAVE_FILTERS: &[(&str, &[&str])] = &[
-    ("PSD Document", &["psd", "psb"]),
-    ("PDF", &["pdf"]),
-    ("PhotoCraft", &["pcraft"]),
-    ("OpenRaster", &["ora"]),
-    ("PNG", &["png"]),
-    ("JPEG", &["jpg", "jpeg"]),
-    ("JPEG XL", &["jxl"]),
-    ("WebP", &["webp"]),
-    ("TIFF", &["tif", "tiff"]),
-    ("Targa", &["tga"]),
-    ("BMP", &["bmp", "dib"]),
-    ("GIF", &["gif"]),
-    ("ICO", &["ico"]),
-    ("OpenEXR", &["exr"]),
-    ("Netpbm", &["pnm"]),
-    ("Radiance HDR", &["hdr"]),
-    ("FITS", &["fits", "fit"]),
-    ("DPX", &["dpx"]),
-    ("DDS", &["dds"]),
-    ("Cineon", &["cin"]),
-    ("Amiga IFF", &["iff"]),
-];
-
-const OTHER_SAVE_FILTERS: &[(&str, &[&str])] = &[("Color Swatches", &["aco"]), ("Color Table", &["act"]), ("Swatch Exchange", &["ase"])];
 
 // A directory read/write grant covers creating and replacing its children.
 const SAVE_FOLDER_MODE: u32 = 1 | 2;
@@ -139,99 +105,142 @@ impl Grants {
     }
 }
 
-fn netpbm_as_pnm(suggested: &str) -> String {
-    let path = Path::new(suggested);
-    let subtype = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).is_some_and(|e| ["pbm", "pgm", "ppm", "pam", "pfm"].contains(&e.as_str()));
-    if subtype { path.with_extension("pnm").to_string_lossy().into_owned() } else { suggested.to_string() }
+#[derive(Default)]
+struct Picks {
+    next: u64,
+    pending: BTreeMap<PickId, PickRequest>,
+    answers: BTreeMap<PickId, Picked>,
+    folders: BTreeMap<String, PathBuf>,
 }
 
-fn save_filters(suggested: &str) -> Vec<(String, Vec<String>)> {
-    let ext = Path::new(suggested).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    let ext = if ["pbm", "pgm", "ppm", "pam", "pfm"].contains(&ext.as_str()) { "pnm".to_string() } else { ext };
-    if let Some((name, exts)) = OTHER_SAVE_FILTERS.iter().find(|(_, exts)| exts.contains(&ext.as_str())) {
-        return vec![(name.to_string(), exts.iter().map(|e| e.to_string()).collect())];
+struct AbilityFiles {
+    ability: OpenHarmonyApp,
+    grants: Arc<Grants>,
+    ctx: egui::Context,
+    queue: task::CommandQueue,
+    picks: Arc<Mutex<Picks>>,
+}
+
+pub fn file_dialog_service(ability: OpenHarmonyApp, grants: Arc<Grants>, ctx: egui::Context) -> Arc<dyn Files> {
+    Arc::new(AbilityFiles { ability, grants, ctx, queue: Default::default(), picks: Default::default() })
+}
+
+async fn choose(app: &OpenHarmonyApp, grants: &Grants, request: &PickRequest) -> Result<Picked, String> {
+    let kind = match request.kind {
+        PickKind::Open | PickKind::OpenMany => "open-file",
+        PickKind::Save => "save-file",
+        PickKind::Folder => "open-folder",
+    };
+    let filters = request.filters.iter().map(|f| FileDialogFilter::new().name(f.name.clone()).pattern(f.extensions.join(";"))).collect();
+    let mut options = FileDialogOptions::new(kind).allow_many(request.kind == PickKind::OpenMany).filters(filters);
+    if let Some(dir) = request.directory.as_deref().or(request.default_directory.as_deref())
+        && let Some(uri) = winit::platform::ohos::drag_drop::file_uri(dir)
+    {
+        options = options.default_location(uri);
     }
-    let mut v: Vec<(String, Vec<String>)> = SAVE_FILTERS.iter().map(|(name, exts)| (name.to_string(), exts.iter().map(|e| e.to_string()).collect())).collect();
-    match v.iter().position(|(_, exts)| exts.contains(&ext)) {
-        Some(i) => {
-            let (name, mut exts) = v.remove(i);
-            exts.retain(|e| *e != ext);
-            exts.insert(0, ext);
-            v.insert(0, (name, exts));
+    if let Some(name) = &request.file_name {
+        options = options.suggested_name(name.clone());
+    }
+    let response = app.show_file_dialog(options).await.map_err(|e| e.to_string())?;
+    let Some(uri) = response.files.first() else { return Ok(Picked::Cancelled) };
+    if request.kind != PickKind::Save {
+        return grants.persist(&response.files, request.kind == PickKind::Folder).map(Picked::Paths);
+    }
+    let mut path = winit::platform::ohos::drag_drop::file_path(uri).ok_or("Cannot resolve selected save URI")?;
+    let file_type = usize::try_from(response.filter).ok().filter(|&i| i < request.filters.len());
+    if path.extension().is_none()
+        && let Some(ext) = file_type
+            .and_then(|i| request.filters.get(i)?.extensions.first().map(String::as_str))
+            .or(request.suggested_extension.as_deref())
+            .filter(|ext| !ext.is_empty())
+    {
+        path.set_extension(ext);
+        if path.exists() {
+            return Err(format!("Choose {} explicitly to replace the existing file", path.display()));
         }
-        None if !ext.is_empty() => v.insert(0, (ext.to_ascii_uppercase(), vec![ext])),
-        None => {}
     }
-    v
+    Ok(if grants.authorize_save(app, &path).await? { Picked::Saved { path, file_type } } else { Picked::Cancelled })
 }
 
-pub fn file_dialog_service(ability: OpenHarmonyApp, grants: Arc<Grants>) -> FileDialogFn {
-    Box::new(move |request, _parent, reply| {
-        let app = ability.clone();
-        let grants = grants.clone();
-        task::spawn(async move {
-            let result: Result<Option<FileDialogAnswer>, String> = async {
-                enum DialogKind {
-                    Open,
-                    Folder,
-                    Save,
+impl AbilityFiles {
+    fn enqueue(&self, mut request: PickRequest, bytes: Option<Vec<u8>>) -> PickId {
+        let mut state = self.picks.lock().unwrap_or_else(PoisonError::into_inner);
+        state.next = state.next.wrapping_add(1);
+        let id = PickId(state.next);
+        if request.directory.is_none() {
+            request.directory = state.folders.get(&request.purpose).cloned();
+        }
+        state.pending.insert(id, request.clone());
+        drop(state);
+        let (app, grants, ctx, picks) = (self.ability.clone(), self.grants.clone(), self.ctx.clone(), self.picks.clone());
+        self.queue.push(async move {
+            if !picks.lock().unwrap_or_else(PoisonError::into_inner).pending.contains_key(&id) {
+                return;
+            }
+            let mut answer = choose(&app, &grants, &request).await.unwrap_or_else(Picked::Unavailable);
+            if let (Some(bytes), Picked::Saved { path, .. }) = (bytes, &answer) {
+                if !picks.lock().unwrap_or_else(PoisonError::into_inner).pending.contains_key(&id) {
+                    return;
                 }
-                let with_dir = |options: FileDialogOptions, dir: Option<String>| match dir
-                    .as_deref()
-                    .and_then(|d| winit::platform::ohos::drag_drop::file_uri(Path::new(d)))
-                {
-                    Some(uri) => options.default_location(uri),
-                    None => options,
-                };
-                let (kind, options) = match request {
-                    FileDialogRequest::Open { multiple, initial_dir, extensions } => {
-                        let filter = match extensions {
-                            Some(exts) => FileDialogFilter::new().name("Supported Files").pattern(exts.join(";")),
-                            None => FileDialogFilter::new().name("All Formats").pattern(OPEN_EXTS.join(";")),
-                        };
-                        (DialogKind::Open, with_dir(FileDialogOptions::new("open-file").allow_many(multiple).filters(vec![filter]), initial_dir))
-                    }
-                    FileDialogRequest::Folder { initial_dir } => (DialogKind::Folder, with_dir(FileDialogOptions::new("open-folder"), initial_dir)),
-                    FileDialogRequest::Save { suggested } => {
-                        let suggested = netpbm_as_pnm(&suggested);
-                        let options = FileDialogOptions::new("save-file")
-                            .filters(
-                                save_filters(&suggested)
-                                    .into_iter()
-                                    .map(|(name, extensions)| FileDialogFilter::new().name(name).pattern(extensions.join(";")))
-                                    .collect(),
-                            )
-                            .suggested_name(
-                                Path::new(&suggested).file_name().map_or_else(|| "Untitled.psd".into(), |name| name.to_string_lossy().into_owned()),
-                            );
-                        (DialogKind::Save, options)
-                    }
-                };
-                let response = app.show_file_dialog(options).await.map_err(|error| error.to_string())?;
-                match kind {
-                    DialogKind::Save => {
-                        let Some(uri) = response.files.first() else { return Ok(None) };
-                        let path = winit::platform::ohos::drag_drop::file_path(uri).ok_or("Cannot resolve selected save URI")?;
-                        Ok(grants.authorize_save(&app, &path).await?.then(|| FileDialogAnswer::SaveTo(path.to_string_lossy().into_owned())))
-                    }
-                    DialogKind::Folder => {
-                        let paths = grants.persist(&response.files, true)?;
-                        Ok(paths.into_iter().next().map(|p| FileDialogAnswer::FolderTo(p.to_string_lossy().into_owned())))
-                    }
-                    DialogKind::Open => {
-                        let paths = grants.persist(&response.files, false)?;
-                        Ok((!paths.is_empty()).then(|| FileDialogAnswer::Paths(paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect())))
-                    }
+                if let Err(error) = photocraft_format::atomic_write(path, &bytes) {
+                    answer = Picked::Failed(error.to_string());
                 }
             }
-            .await;
-            match result {
-                Ok(answer) => reply.send(answer),
-                Err(error) => {
-                    log::error!("PhotoCraft file dialog failed: {error}");
-                    reply.send(Some(FileDialogAnswer::Unavailable(error)));
+            let mut state = picks.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.pending.remove(&id).is_none() {
+                return;
+            }
+            if let Some(path) = answer.first_path() {
+                let folder = if request.kind == PickKind::Folder { Some(path.as_path()) } else { path.parent() };
+                if let Some(folder) = folder {
+                    state.folders.insert(request.purpose, folder.to_path_buf());
                 }
             }
+            state.answers.insert(id, answer);
+            drop(state);
+            ctx.request_repaint();
         });
-    })
+        id
+    }
+}
+
+impl Files for AbilityFiles {
+    fn pick(&self, request: PickRequest) -> PickId {
+        self.enqueue(request, None)
+    }
+    fn save(&self, request: PickRequest, bytes: Vec<u8>) -> PickId {
+        self.enqueue(request, Some(bytes))
+    }
+    fn take_answer(&self, id: PickId) -> Option<Picked> {
+        self.picks.lock().unwrap_or_else(PoisonError::into_inner).answers.remove(&id)
+    }
+    fn forget(&self, id: PickId) {
+        let mut state = self.picks.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending.remove(&id);
+        state.answers.remove(&id);
+    }
+    fn pending_pick(&self) -> Option<PendingPick> {
+        self.picks.lock().unwrap_or_else(PoisonError::into_inner).pending.values().next().map(|request| PendingPick { request: request.clone(), sheet: false })
+    }
+    fn read(&self, path: &Path) -> Result<Vec<u8>, FileError> {
+        std::fs::read(path).map_err(Into::into)
+    }
+    fn write(&self, path: &Path, bytes: &[u8], _: WriteIntent) -> Result<bool, FileError> {
+        if !self.grants.can_save(path) {
+            return Err(FileError::PermissionDenied(path.to_owned()));
+        }
+        photocraft_format::atomic_write(path, bytes).map(|()| false).map_err(|e| FileError::Other(e.to_string()))
+    }
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+    fn last_folder(&self, purpose: &str) -> Option<PathBuf> {
+        self.picks.lock().unwrap_or_else(PoisonError::into_inner).folders.get(purpose).cloned()
+    }
+    fn can_pick(&self) -> bool {
+        true
+    }
+    fn browser_saves(&self) -> bool {
+        false
+    }
 }

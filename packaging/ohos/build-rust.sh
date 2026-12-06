@@ -12,6 +12,8 @@ fi
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$native_dir/llvm/bin/clang"
 export CC_aarch64_unknown_linux_ohos="$native_dir/llvm/bin/clang"
 export AR_aarch64_unknown_linux_ohos="$native_dir/llvm/bin/llvm-ar"
+# cc-rs must parse the quoted sysroot as one argument, including when the SDK path has spaces.
+export CC_SHELL_ESCAPED_FLAGS=1
 export CFLAGS_aarch64_unknown_linux_ohos="--target=aarch64-linux-ohos --sysroot=\"$native_dir/sysroot\""
 # Encoded flags preserve SDK paths containing spaces.
 export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+${CARGO_ENCODED_RUSTFLAGS}$'\x1f'}""-C"$'\x1f'"link-arg=--target=aarch64-linux-ohos"
