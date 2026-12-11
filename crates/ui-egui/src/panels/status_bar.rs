@@ -145,8 +145,11 @@ pub fn status_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let document = app.session.active().map(|st| Size::new(st.doc.size.width as f64, st.doc.size.height as f64));
     let zoom = crate::canvas::active_view(app).map(|view| view.zoom);
     let fit = app.session.active_index().and_then(|idx| {
-        let target = crate::canvas::view_target(app, idx);
-        fit_state_label(crate::theme::Tokens::get(ui.ctx()).pro, crate::canvas::active_view(app), Some(&target), app.canvas_ppp()).map(StatusMessage::new)
+        // The canvas fits with the theme's margin (`space.inset.fit`), so the same target call here must use it.
+        let margin = f64::from(craft::ui::runtime::env::Env::of(ui).tokens.tokens().space.inset.fit);
+        let target = crate::canvas::view_target(app, idx).fit_margin(margin);
+        let pro = crate::theme::Tokens::get(ui.ctx()).pro;
+        fit_state_label(pro, crate::canvas::active_view(app), Some(&target), app.canvas_ppp()).map(StatusMessage::new)
     });
     let message =
         (!app.ui.status.is_empty()).then(|| StatusMessage::new(app.ui.status.clone()).tone(if app.ui.status_error { Tone::Warn } else { Tone::Neutral }));
