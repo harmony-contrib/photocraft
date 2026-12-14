@@ -285,6 +285,33 @@ mod tests {
     use super::*;
     use craft::behavior::kurbo::{Point, Size};
 
+    /// The Pro status bar draws "Fit" for the active view, not only the helper that names it: the
+    /// canvas's first pass fits the new document, and the bar reads that view back.
+    #[test]
+    fn the_pro_status_bar_draws_fit_for_a_fitted_view() {
+        use crate::app::framework::BuildApp as _;
+        use egui::vec2;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use serde_json::json;
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.sync_views();
+        let mut h = Harness::builder().with_size(vec2(1200.0, 900.0)).build_app(
+            |ui, app: &mut PhotocraftApp| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    crate::canvas::testing::document_area(app, ui);
+                    status_bar(app, ui);
+                });
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::AppTheme::pro());
+        h.run_steps(6);
+        assert!(h.query_by_label("Fit").is_some(), "the Pro bar names the fitted view Fit");
+    }
+
     /// A 400 x 300 document centred in an 800 x 600 canvas at `zoom` (points per document unit, ppp 1).
     fn view(zoom: f64) -> CanvasView {
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
