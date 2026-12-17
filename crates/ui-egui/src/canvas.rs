@@ -91,6 +91,7 @@ pub(crate) use document_area::arranged_cells;
 pub use document_area::document_area;
 pub(crate) use document_display::view_target;
 pub use document_display::{CanvasHost, active_view};
+pub(crate) use document_display::active_target;
 pub use document_windows::extra_windows;
 #[cfg(test)]
 pub(crate) use filter_preview::committed_filter_preview;
