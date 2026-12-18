@@ -422,3 +422,37 @@ fn system_fonts_cover_cjk_samples() {
     let all: String = samples.iter().filter(|(_, s)| available(*s)).map(|(t, _)| *t).collect::<Vec<_>>().join(" ");
     assert!(render(&ctx, &all), "{all}");
 }
+
+#[test]
+fn ohos_cjk_candidates_prefer_harmony_sans_and_order_by_han_region() {
+    let sc = ohos_cjk_candidates(Some(Han::Simplified));
+    assert_eq!(sc[0].1, "/system/fonts/HarmonyOS_Sans_SC.ttf");
+    assert_eq!(sc[1].1, "/system/fonts/HarmonyOS_Sans_TC.ttf");
+    assert_eq!(sc[2].1, "/system/fonts/NotoSansCJK-Regular.ttc");
+
+    let tc = ohos_cjk_candidates(Some(Han::Traditional));
+    assert_eq!(tc[0].1, "/system/fonts/HarmonyOS_Sans_TC.ttf");
+    assert_eq!(tc[1].1, "/system/fonts/HarmonyOS_Sans_SC.ttf");
+
+    let default_order = ohos_cjk_candidates(None);
+    assert_eq!(default_order[0].1, "/system/fonts/HarmonyOS_Sans_SC.ttf");
+}
+
+#[test]
+fn ohos_fallback_faces_append_after_app_faces_across_all_ui_families() {
+    let mut stack = UiFonts::new(&I18nScripts)
+        .family(craft::ui::fonts::Family::named("medium").weight(500))
+        .family(craft::ui::fonts::Family::named(SEMIBOLD).weight(600))
+        .app_face("Inter", FontData::from_static(photocraft_text::fonts::INTER_REGULAR.as_slice()), &[FontRef::proportional()])
+        .app_face("JetBrainsMono", FontData::from_static(photocraft_text::fonts::JETBRAINS_MONO_REGULAR.as_slice()), &[FontRef::monospace()])
+        .system_fonts(SystemFonts::Off)
+        .stack();
+    let face = FontData::from_static(photocraft_text::fonts::INTER_REGULAR.as_slice());
+    assert_eq!(append_fallback_faces(&mut stack, &[("ohos-cjk-sc", face)]), 1);
+    for family in [FontRef::proportional(), FontRef::named("medium"), FontRef::named(SEMIBOLD), FontRef::monospace()] {
+        let chain = stack.chain(&family);
+        assert_eq!(chain.last().map(String::as_str), Some("ohos-cjk-sc"), "missing fallback in {family:?}: {chain:?}");
+    }
+    assert_eq!(stack.chain(&FontRef::proportional()).first().map(String::as_str), Some("Inter"));
+    assert_eq!(stack.chain(&FontRef::monospace()).first().map(String::as_str), Some("JetBrainsMono"));
+}

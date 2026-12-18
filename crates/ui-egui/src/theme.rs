@@ -1015,6 +1015,8 @@ pub fn install_runtime(ctx: &egui::Context, frame: Option<craft::window::policy:
 fn install_font_stack(ctx: &egui::Context, fonts: &UiFonts<'_>) {
     let language = crate::i18n::current().code();
     let mut stack = fonts.stack();
+    #[cfg(target_env = "ohos")]
+    crate::cjk_fonts::append_ohos_cjk_fallbacks(&mut stack, language);
     for (name, data) in stack.flat_definitions().font_data {
         let mut data = (*data).clone();
         size_ui_font(ctx, &name, &mut data);
