@@ -404,6 +404,10 @@ fn lp_route(lp: &craft_print::Job, printers: &[craft_print::Printer]) -> Option<
 /// is on the path, the Windows spooler on Windows. `None` in a sandbox without `lp` and in the
 /// browser.
 fn system_spooler() -> Option<&'static str> {
+    // OpenHarmony has no CUPS: never probe for `lp`/`lpstat` there.
+    if cfg!(target_env = "ohos") {
+        return None;
+    }
     match craft_print::backend()? {
         craft_print::Backend::WindowsPdf => Some("windows"),
         craft_print::Backend::Cups => {

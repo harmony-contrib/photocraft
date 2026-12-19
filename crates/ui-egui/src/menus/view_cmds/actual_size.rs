@@ -48,7 +48,7 @@ pub(super) fn apply(app: &mut PhotocraftApp, physical_ppi: Option<f64>, params: 
 }
 
 /// Invalid or absent device metrics must use the explicit Screen Resolution fallback.
-#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[cfg(any(test, target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
 pub(super) fn physical_ppi(pixels: f64, millimeters: f64) -> Option<f64> {
     if !pixels.is_finite() || !millimeters.is_finite() || pixels <= 0.0 || millimeters <= 0.0 {
         return None;
@@ -214,7 +214,7 @@ fn display_ppi(ctx: &egui::Context) -> Option<f64> {
     best.1
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn display_ppi(ctx: &egui::Context) -> Option<f64> {
     use x11rb::{connection::Connection, protocol::randr::ConnectionExt};
 
@@ -247,7 +247,7 @@ fn display_ppi(ctx: &egui::Context) -> Option<f64> {
     best.1
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
 fn display_ppi(_ctx: &egui::Context) -> Option<f64> {
     None
 }

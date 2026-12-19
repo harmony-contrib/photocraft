@@ -536,7 +536,13 @@ fn reveal_command_on(os: &str, path: &str) -> Result<(&'static str, Vec<String>)
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), target_env = "ohos"))]
+fn spawn(program: &str, _: &[String]) -> Result<()> {
+    // No file manager to launch from the app sandbox on OpenHarmony.
+    Err(other(format!("{program}: showing a file in the file manager is not supported on OpenHarmony")))
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))]
 fn spawn(program: &str, args: &[String]) -> Result<()> {
     std::process::Command::new(program).args(args).spawn().map(|_| ()).map_err(|e| other(format!("{program}: {e}")))
 }

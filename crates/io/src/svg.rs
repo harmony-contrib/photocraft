@@ -161,14 +161,14 @@ fn resolve_generic_families(db: &mut usvg::fontdb::Database, system: impl Fn(&st
 
 /// The family Fontconfig sets a generic family in (`fc-match sans-serif`), as the rest of the
 /// desktop does; `None` without Fontconfig.
-#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(target_arch = "wasm32")))]
 fn system_generic_family(generic: &str) -> Option<String> {
     let out = std::process::Command::new("fc-match").args(["--format=%{family[0]}", generic]).output().ok()?;
     let name = String::from_utf8(out.stdout).ok()?;
     Some(name.trim().to_string()).filter(|n| out.status.success() && !n.is_empty())
 }
 
-#[cfg(not(all(target_os = "linux", not(target_arch = "wasm32"))))]
+#[cfg(not(all(target_os = "linux", not(target_env = "ohos"), not(target_arch = "wasm32"))))]
 fn system_generic_family(_generic: &str) -> Option<String> {
     None
 }
