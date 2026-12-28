@@ -1,7 +1,9 @@
 use craft::behavior::CanvasView;
+use craft::behavior::canvas::ZoomScheme;
 use craft::behavior::kurbo::Size;
 use craft::theme::variant::Tone;
 use craft::ui::bars::{Bar, BarKind, StatusItem, StatusMessage, StatusProgress, StatusReadout, StatusValues};
+use craft::ui::canvas::{ViewCommands, ViewTarget};
 use craft::ui::contract::{Bind, MemoProps, MemoView, Outbox, PaneEdge, Props as _, ShellPane, ShowContainer as _};
 use craft::ui::layout_components::Row;
 use craft::ui::runtime::commands::CommandRef;
@@ -45,6 +47,9 @@ struct StatusProps<'a> {
     /// The zoom of the active document's main canvas as its last pass showed it, the one view field the readout shows
     /// (a pan leaves it as it is); a document not yet shown has no readout.
     zoom: Option<f64>,
+    /// The Pro bar's word for a fitted view: "Fit" when the active canvas shows the document fitted, else `None` (the
+    /// bar shows the percentage). Classic keeps the percentage even when fitted.
+    fit: Option<StatusMessage>,
     message: Option<StatusMessage>,
     out: Outbox<'a, StatusEvent>,
 }
@@ -114,6 +119,25 @@ fn status_region(region: &mut StatusRegion<'_>, ui: &mut egui::Ui) {
     ui.expand_to_include_rect(region.rect);
 }
 
+/// The Pro status bar's word for `view`: "Fit" when the view settles on what Fit on Screen gives, so the view already
+/// shows the document fitted; `None` otherwise, and outside Pro, where the bar keeps the percentage. The Classic bar
+/// and a fitted check on a view without a document (`target`) have nothing to name.
+///
+/// `view` is the canvas's settled target, which the app's `View` carries back as f32 zoom and centre: a fresh fit
+/// lands a hair away from those rounded values, so the two compare within f32's reach rather than exactly. A zoom the
+/// user set is many f32 steps away from the fit unless they chose the fit zoom itself.
+fn fit_state_label(pro: bool, view: Option<CanvasView>, target: Option<&ViewTarget>, pixels_per_point: f32) -> Option<&'static str> {
+    if !pro {
+        return None;
+    }
+    let (view, target) = (view?, target?);
+    let mut fitted = view;
+    ViewCommands::FitOnScreen.apply(&mut fitted, target, None, pixels_per_point, &ZoomScheme::PHOTOSHOP);
+    let close = |a: f64, b: f64, slack: f64| (a - b).abs() <= slack * a.abs().max(b.abs()).max(1.0);
+    (close(fitted.zoom, view.zoom, 1e-6) && close(fitted.center.x, view.center.x, 1e-5) && close(fitted.center.y, view.center.y, 1e-5))
+        .then_some(tl!("Fit"))
+}
+
 /// The status bar: the zoom readout of the active document and the latest status
 /// message, and at the far end the render-path note, the background redraw and the background jobs' progress with
 /// Cancel (#210). The surrounding region replays while its version holds. The body and the trailing group each
@@ -126,6 +150,13 @@ pub fn status_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let item = chrome_ui::status_item(&app.ui.chrome);
     let document = app.session.active().map(|st| Size::new(st.doc.size.width as f64, st.doc.size.height as f64));
     let zoom = crate::canvas::active_view(app).map(|view| view.zoom);
+    let fit = app.session.active_index().and_then(|idx| {
+        // The canvas fits with the theme's margin (`space.inset.fit`), so the same target call here must use it.
+        let margin = f64::from(craft::ui::runtime::env::Env::of(ui).tokens.tokens().space.inset.fit);
+        let target = crate::canvas::view_target(app, idx).fit_margin(margin);
+        let pro = crate::theme::Tokens::get(ui.ctx()).pro;
+        fit_state_label(pro, crate::canvas::active_target(app), Some(&target), app.canvas_ppp()).map(StatusMessage::new)
+    });
     let message =
         (!app.ui.status.is_empty()).then(|| StatusMessage::new(app.ui.status.clone()).tone(if app.ui.status_error { Tone::Warn } else { Tone::Neutral }));
     let render_path = chrome_ui::render_path_label(app)
@@ -141,7 +172,8 @@ pub fn status_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             let _ = MemoView::new("status-bar-trailing", props, trailing_view).show(ui);
         })
         .show(ui, |ui, _| {
-            let props = StatusProps { values: values.clone(), item, document, zoom, message: message.clone(), out: Outbox::new(&mut body_sent) };
+            let props =
+                StatusProps { values: values.clone(), item, document, zoom, fit: fit.clone(), message: message.clone(), out: Outbox::new(&mut body_sent) };
             let _ = MemoView::new("status-bar", props, body_view).show(ui);
         });
     let (mut picked, mut edited, mut invalid_zoom, mut cancelled) = (None, None, None, false);
@@ -201,6 +233,9 @@ fn body_view(props: &mut StatusProps<'_>, ui: &mut egui::Ui) {
 fn body_members(props: &mut StatusProps<'_>, ui: &mut egui::Ui) {
     match (props.document, props.zoom) {
         (Some(size), Some(zoom)) => {
+            if let Some(fit) = &props.fit {
+                fit.show(ui);
+            }
             let out = StatusReadout::new(Bind::given(zoom), size, props.item, &props.values).show(ui);
             if let Some(picked) = out.item {
                 props.out.send(StatusEvent::Item(picked));
@@ -249,4 +284,92 @@ pub(crate) fn document_window_status(app: &mut PhotocraftApp, ui: &mut egui::Ui,
     }
     chrome_ui::zoom_alert(app, invalid_zoom);
     edited
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft::behavior::kurbo::{Point, Size};
+
+    /// The Pro status bar draws "Fit" for the active view, not only the helper that names it: the
+    /// canvas's first pass fits the new document, and the bar reads that view back.
+    #[test]
+    fn the_pro_status_bar_draws_fit_for_a_fitted_view() {
+        use crate::app::framework::BuildApp as _;
+        use egui::vec2;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use serde_json::json;
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.sync_views();
+        let mut h = Harness::builder().with_size(vec2(1200.0, 900.0)).build_app(
+            |ui, app: &mut PhotocraftApp| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    crate::canvas::testing::document_area(app, ui);
+                    status_bar(app, ui);
+                });
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::AppTheme::pro());
+        h.run_steps(6);
+        assert!(h.query_by_label("Fit").is_some(), "the Pro bar names the fitted view Fit");
+    }
+
+    /// The canvas at the device's interface scale (a 2000 x 1208 point window at ppp 1.56): the settled view the bar
+    /// reads comes back through the app's `View`, which keeps the zoom and centre as f32, so a fresh fit misses it by
+    /// a hair; the Pro bar still names a fitted document Fit (#20).
+    #[test]
+    fn the_pro_status_bar_draws_fit_at_the_device_scale() {
+        use crate::app::framework::BuildApp as _;
+        use egui::vec2;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use serde_json::json;
+
+        for (width, height) in [(800, 600), (3000, 2000)] {
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+            app.run("file.new", json!({"width": width, "height": height})).unwrap();
+            app.sync_views();
+            let mut h = Harness::builder().with_size(vec2(2000.0, 1208.0)).with_pixels_per_point(1.56).build_app(
+                |ui, app: &mut PhotocraftApp| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        crate::canvas::testing::document_area(app, ui);
+                        status_bar(app, ui);
+                    });
+                },
+                app,
+            );
+            PhotocraftApp::setup_context(&h.ctx, crate::theme::AppTheme::default());
+            h.run_steps(6);
+            assert!(h.query_by_label("Fit").is_some(), "the Pro bar names the fitted {width} x {height} document Fit");
+        }
+    }
+
+    /// A 400 x 300 document centred in an 800 x 600 canvas at `zoom` (points per document unit, ppp 1).
+    fn view(zoom: f64) -> CanvasView {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        CanvasView::new(rect, Point::new(200.0, 150.0), zoom)
+    }
+
+    #[test]
+    fn status_bar_pro_shows_fit_state() {
+        let target = ViewTarget::new(Size::new(400.0, 300.0));
+        // A small document fitted at 100% is named Fit by the Pro bar...
+        assert_eq!(fit_state_label(true, Some(view(1.0)), Some(&target), 1.0), Some("Fit"));
+        // ...a zoomed-in view keeps the percentage...
+        assert_eq!(fit_state_label(true, Some(view(2.0)), Some(&target), 1.0), None);
+        // ...and the Classic bar never says Fit.
+        assert_eq!(fit_state_label(false, Some(view(1.0)), Some(&target), 1.0), None);
+        // A fractional fit reaches the bar as the f32 device zoom the app's View keeps: still the fit...
+        let rect = egui::Rect::from_min_max(egui::pos2(8.0, 34.0), egui::pos2(1992.0, 1200.0));
+        let target = ViewTarget::new(Size::new(3000.0, 2000.0)).fit_margin(20.0);
+        let settled = CanvasView::new(rect, Point::new(1500.0, 1000.0), 0.5630000103926052);
+        assert_eq!(fit_state_label(true, Some(settled), Some(&target), 1.56), Some("Fit"));
+        // ...and a zoom a step away from it is not.
+        let zoomed = CanvasView::new(rect, Point::new(1500.0, 1000.0), 0.575);
+        assert_eq!(fit_state_label(true, Some(zoomed), Some(&target), 1.56), None);
+    }
 }

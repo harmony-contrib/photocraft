@@ -120,6 +120,15 @@ pub fn active_view(app: &PhotocraftApp) -> Option<CanvasView> {
     ToolHost::shown_space(app.ctx(), CanvasHost::primary(app, idx).canvas_id()).map(|space| space.view)
 }
 
+/// The view the active document's canvas settled on, as its last pass left it: the space's target, not the
+/// pixel-aligned [`active_view`](active_view) the canvas draws and its tool reads. A fit check compares the settled
+/// view with a fresh fit, and the on-screen view is moved by up to half a device pixel to align the document's pixel
+/// edges, which a fresh fit would not reproduce.
+pub(crate) fn active_target(app: &PhotocraftApp) -> Option<CanvasView> {
+    let idx = app.session.active_index()?;
+    ToolHost::shown_space(app.ctx(), CanvasHost::primary(app, idx).canvas_id()).map(|space| space.target())
+}
+
 /// The document point under the screen point `pos` of the active document's main canvas; `None` when `pos` is outside
 /// the canvas.
 pub(crate) fn doc_point_at(app: &PhotocraftApp, pos: Pos2) -> Option<Point> {
